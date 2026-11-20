@@ -8,16 +8,19 @@
 struct fshift {
     unsigned channels;
     unsigned fftlen;
+    unsigned nbins;                     /* num_frames of mha_spec_t = fftlen/2+1 */
     float srate;
     int kmin, kmax, dfb;
     float delta_phi_re, delta_phi_im;   /* per-block advance exp(i*2*pi*df*fragsize/srate) */
     float dpt_re, dpt_im;               /* accumulated total, kept unit magnitude */
 };
 
-/* fft_find_bin (fshift.cpp:20): round(f*fftlen/srate) */
+/* fft_find_bin (fshift.cpp:20): round(frequency*fftlen/srate) — the
+ * expression evaluates in float (mha_real_t), round() takes the double */
 static int fshift_find_bin(float frequency, unsigned fftlen, float srate)
 {
-    return (int)floor((double)frequency * fftlen / (double)srate + 0.5);
+    float v = frequency * fftlen / srate;
+    return (int)round((double)v);
 }
 
 /* fshift_config_t ctor (fshift.cpp:31): bins from (fftlen,srate),
@@ -29,9 +32,14 @@ static void fshift_recompute(fshift_t *s, float fmin, float fmax, float df,
     s->kmax = fshift_find_bin(fmax, s->fftlen, s->srate);
     s->dfb  = fshift_find_bin(df,  s->fftlen, s->srate);
     {
-        double w = (double)fragsize * (double)df * 2.0 * M_PI / (double)s->srate;
-        s->delta_phi_re = (float)cos(w);
-        s->delta_phi_im = (float)sin(w);
+        /* ctor (fshift.cpp:33-34): the angle is an all-float expression —
+         * (fragsize*df)*(float)M_PI*2.0f/srate — evaluated in float before
+         * cos()/sin() see it. Computing it in double rotates the phase
+         * accumulator by a slightly different angle every block and the
+         * error accumulates over the file. */
+        float wf = (float)fragsize * df * (float)M_PI * 2.0f / s->srate;
+        s->delta_phi_re = (float)cos((double)wf);
+        s->delta_phi_im = (float)sin((double)wf);
     }
     s->dpt_re = 1.0f;
     s->dpt_im = 0.0f;
@@ -44,10 +52,11 @@ size_t fshift_memsize(void)
 
 int fshift_init_inplace(void *mem, size_t bytes, fshift_t **s,
                         float fmin, float fmax, float df,
-                        unsigned fftlen, unsigned fragsize,
+                        unsigned fftlen, unsigned nbins, unsigned fragsize,
                         float srate, unsigned channels)
 {
-    if (!mem || !s || channels == 0 || fftlen == 0 || fragsize == 0 || srate <= 0.0f)
+    if (!mem || !s || channels == 0 || fftlen == 0 || nbins == 0 || fragsize == 0
+        || srate <= 0.0f)
         return MHAPORT_EINVAL;
     if (bytes < fshift_memsize())
         return MHAPORT_ENOMEM;
@@ -57,6 +66,7 @@ int fshift_init_inplace(void *mem, size_t bytes, fshift_t **s,
         fshift_t *inst = (fshift_t *)base;
         inst->channels = channels;
         inst->fftlen = fftlen;
+        inst->nbins = nbins;
         inst->srate = srate;
         *s = inst;
     }
@@ -84,11 +94,12 @@ void fshift_process_spec(fshift_t *s, float *re, float *im)
     if (df == 0)
         return;
     for (ch = 0; ch < s->channels; ++ch) {
-        size_t base = (size_t)ch * s->fftlen;
+        size_t base = (size_t)ch * s->nbins;
         if (df < 0) {
-            for (int fr = s->kmin; fr <= s->kmax; ++fr) {
+            /* fshift.cpp:43: for(fr = kmin; fr < kmax; ++fr) — kmax excluded */
+            for (int fr = s->kmin; fr < s->kmax; ++fr) {
                 int idx = fr + df;
-                if (idx >= 0 && idx < (int)s->fftlen) {
+                if (idx >= 0 && idx < (int)s->nbins) {
                     /* bin[idx] += bin[fr] * dpt (complex) */
                     float fre = re[base + fr], fim = im[base + fr];
                     re[base + idx] += fre * s->dpt_re - fim * s->dpt_im;
@@ -98,9 +109,10 @@ void fshift_process_spec(fshift_t *s, float *re, float *im)
                 }
             }
         } else {
+            /* fshift.cpp:52: for(fr = kmax; (fr+1) > kmin; --fr) — kmin included */
             for (int fr = s->kmax; fr + 1 > s->kmin; --fr) {
                 int idx = fr + df;
-                if (idx >= 0 && idx < (int)s->fftlen) {
+                if (idx >= 0 && idx < (int)s->nbins) {
                     float fre = re[base + fr], fim = im[base + fr];
                     re[base + idx] += fre * s->dpt_re - fim * s->dpt_im;
                     im[base + idx] += fre * s->dpt_im + fim * s->dpt_re;
@@ -110,10 +122,14 @@ void fshift_process_spec(fshift_t *s, float *re, float *im)
             }
         }
     }
-    /* dpt *= delta_phi; dpt /= |dpt| (fshift.cpp:59-60) */
+    /* dpt *= delta_phi; dpt /= |dpt| (fshift.cpp:59-60) — the original
+     * divides by MHASignal::abs(complex) = (float)sqrt((double)abs2),
+     * double sqrt truncated to float; sqrtf here would drift the phase
+     * trajectory by ~1 ulp per block and accumulate */
     float nre = s->dpt_re * s->delta_phi_re - s->dpt_im * s->delta_phi_im;
     float nim = s->dpt_re * s->delta_phi_im + s->dpt_im * s->delta_phi_re;
-    float mag = sqrtf(nre * nre + nim * nim);
+    float mag2 = nre * nre + nim * nim;
+    float mag = (float)sqrt((double)mag2);
     s->dpt_re = nre / mag;
     s->dpt_im = nim / mag;
 }

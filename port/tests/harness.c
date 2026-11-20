@@ -29,6 +29,8 @@
 #include "../nr/nsc_port.h"
 #include "../adm/adm_port.h"
 #include "../windnoise/wn_port.h"
+#include "../fshift/fshift_port.h"
+#include "../coherence/coherence_port.h"
 
 #define BLOCK 64
 
@@ -295,6 +297,73 @@ int main(int argc, char **argv)
             float *blk = buf + (size_t)k * channels;
             stft_wave2spec(s, blk, sre, sim);
             wn_process(wn, sre, sim, det, quot);
+            stft_spec2wave(s, sre, sim, blk);
+        }
+    } else if (!strcmp(algo, "fshift")) {
+        /* quantized spectral frequency shift, spectral plugin between our
+         * stft analysis/synthesis (ref_fshift.cfg: 16k, fftlen 256, wnd 256
+         * exp 0.5, hop 128, stereo, fmin 4000 fmax 7500; df from FSHIFT_DF,
+         * default +500) */
+        const unsigned FHOP = 128, FFFT = 256;
+        stft_t *s;
+        fshift_t *fs;
+        unsigned nbins;
+        size_t ms, as_;
+        void *ar;
+        float *sre, *sim;
+        float df = 500.0f;
+        if (channels != 2) goto out;
+        if (getenv("FSHIFT_DF")) df = (float)atof(getenv("FSHIFT_DF"));
+        if (stft_init(malloc(ms = stft_memsize(channels, FFFT, FFFT, FHOP)),
+                      ms, &s, ar = malloc(as_ = stft_arena_memsize(FFFT)), as_,
+                      channels, FFFT, FFFT, FHOP,
+                      STFT_WND_HANN, 0.5f, 0.5f)) goto out;
+        nbins = stft_nbins(s);
+        ms = fshift_memsize();
+        if (fshift_init_inplace(malloc(ms), ms, &fs, 4000.0f, 7500.0f, df,
+                                FFFT, nbins, FHOP, 16000.0f, channels)) goto out;
+        sre = malloc((size_t)nbins * channels * sizeof(float));
+        sim = malloc((size_t)nbins * channels * sizeof(float));
+        for (k = 0; k + FHOP <= frames; k += FHOP) {
+            float *blk = buf + (size_t)k * channels;
+            stft_wave2spec(s, blk, sre, sim);
+            fshift_process_spec(fs, sre, sim);
+            stft_spec2wave(s, sre, sim, blk);
+        }
+    } else if (!strcmp(algo, "coh")) {
+        /* binaural coherence filter, spectral plugin between our stft
+         * analysis/synthesis (ref_coherence.cfg: 16k, fftlen 256, wnd 256
+         * exp 0.5, hop 128, stereo, 3 linear hanning bands at
+         * 500/2000/4000 Hz, tau 0.04 s, alpha 1, mapping [0 1], ipd) */
+        const unsigned CHOP = 128, CFFT = 256;
+        const float cfreq[3] = { 500.0f, 2000.0f, 4000.0f };
+        stft_t *s;
+        coherence_t *coh;
+        fftfb_t *fb;
+        unsigned nbins;
+        size_t ms, as_, fms, cms;
+        void *ar;
+        float *sre, *sim;
+        if (channels != 2) goto out;
+        if (stft_init(malloc(ms = stft_memsize(channels, CFFT, CFFT, CHOP)),
+                      ms, &s, ar = malloc(as_ = stft_arena_memsize(CFFT)), as_,
+                      channels, CFFT, CFFT, CHOP,
+                      STFT_WND_HANN, 0.5f, 0.5f)) goto out;
+        nbins = stft_nbins(s);
+        fms = fftfb_memsize(nbins, 3u);
+        if (fftfb_init(malloc(fms), fms, &fb, CFFT, 16000.0f, cfreq, 3u,
+                       FFTFB_FTYPE_CENTER, FFTFB_SCALE_LINEAR,
+                       FFTFB_SHAPE_HANNING, 0.0f, 0)) goto out;
+        cms = coherence_memsize(3u, 0u);
+        if (coherence_init(malloc(cms), cms, &coh, 3u, 16000.0f / CHOP,
+                           0.04f, 0, cfreq, 1.0f, 0.0f,
+                           0.0f, 1.0f, 1, 0, 0, 1.0f, 0.0f, 0u)) goto out;
+        sre = malloc((size_t)nbins * channels * sizeof(float));
+        sim = malloc((size_t)nbins * channels * sizeof(float));
+        for (k = 0; k + CHOP <= frames; k += CHOP) {
+            float *blk = buf + (size_t)k * channels;
+            stft_wave2spec(s, blk, sre, sim);
+            coherence_process_spec(coh, sre, sim, nbins, fb);
             stft_spec2wave(s, sre, sim, blk);
         }
     } else if (!strcmp(algo, "afc")) {

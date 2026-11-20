@@ -63,8 +63,10 @@ typedef enum {
     MHA_STAGE_COMP,         /* dc_simple: broadband dynamic compression  */
     MHA_STAGE_AFC,          /* adaptive feedback canceller               */
     MHA_STAGE_WINDNOISE,    /* wind detection + clean-channel replacement*/
+    MHA_STAGE_COHERENCE,    /* binaural coherence filter (2 channels)    */
     MHA_STAGE_NOISE_RED,    /* noise PSD estimation + cepstral Wiener     */
     MHA_STAGE_BANDS,        /* WDRC: fftfb bands -> mband -> apply       */
+    MHA_STAGE_FSHIFT,       /* quantized spectral frequency shift        */
     MHA_STAGE_LIMITER,      /* softclip                                  */
     MHA_STAGE_COUNT
 } mha_stage_t;
@@ -126,6 +128,29 @@ typedef struct {
     unsigned blocks_no_update;
     float    beta_fixed;        /* unused by the port, kept for symmetry  */
 } mha_afc_cfg_t;
+
+/* binaural coherence filter (ex17 "coh"): needs exactly 2 working channels;
+ * the band layout comes from cfg.bands (shared fftfb instance) */
+typedef struct {
+    int   enabled;
+    float tau_s;                /* coherence smoothing time constant (0.04 s)*/
+    int   tau_periods;          /* nonzero: tau is PERIODS per band instead  */
+    float alpha;                /* gain exponent (1.0)                       */
+    float limit_db;             /* soft limit / dB, 0 disables              */
+    float mapping_min, mapping_max;   /* coherence-to-gain interval [0 1]   */
+    int   avg_ipd;              /* 1 = ipd (default), 0 = spectral average  */
+    int   invert;               /* invert the mapped gain                    */
+    int   ltg_comp;             /* long-term gain compensation               */
+    float ltg_tau_s;            /* its smoothing time constant (1 s)        */
+    float staticgain_db;        /* per-band static gain / dB, uniform       */
+    unsigned delay_blocks;      /* gain delay in fragments (0)              */
+} mha_coh_cfg_t;
+
+/* quantized spectral frequency shift (ex05/ex17 "fshift", anti-howling) */
+typedef struct {
+    int   enabled;
+    float fmin, fmax, df;       /* Hz; df > 0 shifts energy up             */
+} mha_fshift_cfg_t;
 
 typedef struct {
     unsigned fftlen;            /* even, power of two                     */
@@ -212,10 +237,12 @@ typedef struct {
     mha_beam_cfg_t  beam;
     mha_comp_cfg_t  comp;
     mha_afc_cfg_t   afc;
+    mha_coh_cfg_t   coh;
     mha_fft_cfg_t   fft;
     mha_wn_cfg_t    wn;
     mha_nr_cfg_t    nr;
     mha_bands_cfg_t bands;
+    mha_fshift_cfg_t fshift;
     mha_lim_cfg_t   lim;
 } mha_chain_cfg_t;
 
@@ -257,6 +284,11 @@ int  mha_chain_set_gain_table(mha_chain_t *c, const float *gain_table_db,
 /* per-stage audio controls that make sense as live parameters */
 int  mha_chain_set_gain_db(mha_chain_t *c, const float *gain_db);
 int  mha_chain_set_band_gains_db(mha_chain_t *c, const float *gain_db);
+
+/* diagnostics for the coherence stage (the plugin's AC variables):
+ * coh_rlp: per-band smoothed |cg|; coh_c: per-band smoothed phasor (re,im) */
+const float *mha_chain_coh_rlp(const mha_chain_t *c);
+const float *mha_chain_coh_c(const mha_chain_t *c);
 
 /* diagnostics: the last wind-noise quotients and detected flags */
 const float *mha_chain_wind_quotient(const mha_chain_t *c);

@@ -59,13 +59,19 @@ static int wav_load(const char *fn, wav_t *w)
 static int wav_save(const char *fn, const float *d, unsigned ch, unsigned frames)
 {
     FILE *f = fopen(fn, "wb");
-    unsigned fsz = 16, fmt = 3, sr = 16000, br = sr * 4 * ch, ba = 4 * ch;
-    unsigned short sb = 32, nch = (unsigned short)ch;
+    unsigned fsz = 16, sr = 16000, br = sr * 4 * ch, ba = 4 * ch;
+    unsigned short audio_format = 3, sb = 32, nch = (unsigned short)ch;
     long dsz = (long)frames * ch * 4;
     long rsz = 36 + dsz;
     if (!f) return 0;
     fwrite("RIFF", 1, 4, f); fwrite(&rsz, 4, 1, f); fwrite("WAVEfmt ", 1, 8, f);
-    fwrite(&fsz, 4, 1, f); fwrite(&fmt, 4, 1, f); fwrite(&nch, 2, 1, f);
+    fwrite(&fsz, 4, 1, f);
+    fwrite(&audio_format, 2, 1, f);   /* audio_format was written as a
+                                       * 4-byte unsigned here before, which
+                                       * shifted the whole fmt body by two
+                                       * bytes and made the WAV unreadable
+                                       * by compare.py */
+    fwrite(&nch, 2, 1, f);
     fwrite(&sr, 4, 1, f); fwrite(&br, 4, 1, f); fwrite(&ba, 2, 1, f);
     fwrite(&sb, 2, 1, f); fwrite("data", 1, 4, f); fwrite(&dsz, 4, 1, f);
     fwrite(d, 1, (size_t)dsz, f);
@@ -222,6 +228,10 @@ int main(int argc, char **argv)
     cfg.bands.fc_hz[2] = 2000.0f; cfg.bands.fc_hz[3] = 5000.0f;
     cfg.pa_per_unit = 6.31f;     /* 1.0 FS -> 110 dB SPL */
     cfg.comp.enabled = 1;
+    /* the new stages share the band table above and are strictly binaural
+     * (the wind-mode input is stereo, so their instances get built) */
+    cfg.coh.enabled = 1;
+    cfg.fshift.enabled = 1;
     cfg.lim.enabled = 1;  cfg.lim.start_db = 100.0f;
     /* AFC needs the real loop delay: with d_roundtrip = 0 the canceller sees
      * the loudspeaker signal with no delay at all, the loop gain exceeds one
@@ -304,6 +314,8 @@ int main(int argc, char **argv)
         acfg.wn.enabled = 0;
         acfg.nr.enabled = 0;
         acfg.bands.enabled = 0;
+        acfg.coh.enabled = 0;
+        acfg.fshift.enabled = 0;
         acfg.afc.enabled = 1;
         acfg.afc.ntaps = 64;
         acfg.afc.d_forward = 16;
@@ -505,6 +517,46 @@ int main(int argc, char **argv)
         printf("  info full-chain peak = %.4f, non-finite guard fired %u times\n",
                (double)peak, nfc);
         if (argc > 2 && o) wav_save(argv[2], o, in.channels, in.frames);
+        free(o);
+    }
+
+    /* ---- 3b. binaural smoke: BEAM + COHERENCE + FSHIFT + everything ----
+     * The coherence filter lives after the beamformer in the binaural pair,
+     * so this exercises the spatial -> spectral hand-off.  The ADM runs with
+     * trivial 2-tap FIRs (identity pass-through coefficients): the smoke
+     * checks integration, not the ADM's own numerics (validated above). */
+    {
+        mha_chain_cfg_t bc = cfg;
+        static unsigned front[2] = { 0u, 1u }, rear[2] = { 1u, 0u };
+        static float nofir[2] = { 1.0f, 0.0f };
+        unsigned nfc = 0, i2;
+        size_t sz = (size_t)in.frames * in.channels;
+        unsigned mask = ((1u << MHA_STAGE_COUNT) - 1u) & ~(1u << MHA_STAGE_AFC);
+        int finite;
+        float peak = 0.0f;
+        float *o;
+        bc.beam.enabled = 1;
+        bc.beam.n_adm = 2;
+        bc.beam.front_ch = front;
+        bc.beam.rear_ch = rear;
+        bc.beam.lp_fir = nofir;       bc.beam.lp_order = 2;
+        bc.beam.decomb_fir = nofir;   bc.beam.decomb_order = 2;
+        bc.beam.wind_guard = 0;       /* detector already covered in test 2 */
+        o = run_masked(&bc, &in, mask, hop, &nfc);
+        finite = o && all_finite(o, sz);
+        for (i2 = 0; o && i2 < sz; i2++) {
+            float a = o[i2] < 0.0f ? -o[i2] : o[i2];
+            if (a > peak) peak = a;
+        }
+        {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "binaural smoke (BEAM+COH+FSHIFT+all): finite "
+                     "(guard %u), peak %.4f", nfc, (double)peak);
+            CHECK(finite && nfc == 0u && peak < 4.0f, msg);
+        }
+        if (argc > 2 && o) wav_save("chain_binaural_out.wav", o, in.channels,
+                                    in.frames);
         free(o);
     }
 

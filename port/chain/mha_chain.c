@@ -15,6 +15,8 @@
 #include "../softclip/softclip_port.h"
 #include "../firdesign/firdesign_port.h"
 #include "../gain/gain_port.h"
+#include "../coherence/coherence_port.h"
+#include "../fshift/fshift_port.h"
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
@@ -46,6 +48,8 @@ struct mha_chain {
     unsigned     gt_len;
     softclip_t  *lim;
     gain_t      *pre;              /* 0 dB placeholders for live gain     */
+    coherence_t *coh;
+    fshift_t    *fshift;
 
     unsigned nbins, bands, hop;
     /* working buffers */
@@ -94,6 +98,8 @@ enum {
     L_MBAND,
     L_DC_MB,
     L_GTAB,
+    L_COH,
+    L_FSHIFT,
     L_LIM,
     L_GAIN,
     L_BUF,
@@ -107,7 +113,15 @@ enum {
 /* stages whose presence is implied by another one */
 static int chain_needs_fft(const mha_chain_cfg_t *cfg)
 {
-    return cfg->wn.enabled || cfg->nr.enabled || cfg->bands.enabled;
+    return cfg->wn.enabled || cfg->nr.enabled || cfg->bands.enabled
+        || cfg->coh.enabled || cfg->fshift.enabled;
+}
+
+/* the fftfb band table is shared: the WDRC stage needs it for the band
+ * powers, the coherence stage for the weights and the bin ranges */
+static int chain_needs_fftfb(const mha_chain_cfg_t *cfg)
+{
+    return cfg->bands.enabled || cfg->coh.enabled;
 }
 
 static int chain_needs_beam(const mha_chain_cfg_t *cfg)
@@ -125,7 +139,7 @@ static size_t chain_layout(const mha_chain_cfg_t *cfg, size_t sz[L_COUNT])
     unsigned ch = cfg->channels;
     unsigned nbins = chain_nbins(cfg);
     unsigned maxb = cfg->max_block;
-    unsigned bands = cfg->bands.enabled ? cfg->bands.nbands : 0u;
+    unsigned bands = chain_needs_fftfb(cfg) ? cfg->bands.nbands : 0u;
     int i;
 
     for (i = 0; i < L_COUNT; i++) sz[i] = 0;
@@ -157,9 +171,17 @@ static size_t chain_layout(const mha_chain_cfg_t *cfg, size_t sz[L_COUNT])
         sz[L_NSC] = nsc_memsize(ch, cfg->fft.fftlen);
     }
 
-    if (bands) {
-        sz[L_FFTFB] = fftfb_memsize(nbins, bands);
-        sz[L_MBAND] = mband_burn_memsize(bands, ch);
+    if (cfg->bands.enabled || cfg->coh.enabled)
+        sz[L_FFTFB] = fftfb_memsize(nbins, cfg->bands.nbands);
+
+    if (cfg->coh.enabled)
+        sz[L_COH] = coherence_memsize(cfg->bands.nbands, cfg->coh.delay_blocks);
+
+    if (cfg->fshift.enabled)
+        sz[L_FSHIFT] = fshift_memsize();
+
+    if (cfg->bands.enabled) {
+        sz[L_MBAND] = mband_burn_memsize(cfg->bands.nbands, ch);
         /* the compression rule runs at the block rate on bands*channels
          * "channels" (one value per band), so its channel count is
          * bands*channels */
@@ -226,6 +248,8 @@ size_t mha_chain_memsize(const mha_chain_cfg_t *cfg)
     if (!cfg || cfg->channels == 0 || cfg->max_block == 0) return 0;
     if (cfg->input_channels == 0) return 0;
     if (chain_needs_beam(cfg) && cfg->beam.n_adm == 0) return 0;
+    /* the coherence stage is strictly binaural, like the plugin */
+    if (cfg->coh.enabled && cfg->channels != 2) return 0;
     chain_layout(cfg, sz);
     return chain_total(sz);
 }
@@ -353,6 +377,29 @@ void mha_chain_cfg_default(mha_chain_cfg_t *cfg,
     cfg->lim.tau_decay = 0.005f;
     cfg->lim.start_db = 100.0f;
     cfg->lim.slope_db = 0.5f;
+
+    /* coherence filter: plugin defaults (tau 0.04 s, alpha 1, mapping [0 1],
+     * average ipd, no limit, no invert, no ltg, staticgain 0, delay 0) */
+    cfg->coh.enabled = 0;
+    cfg->coh.tau_s = 0.04f;
+    cfg->coh.tau_periods = 0;
+    cfg->coh.alpha = 1.0f;
+    cfg->coh.limit_db = 0.0f;
+    cfg->coh.mapping_min = 0.0f;
+    cfg->coh.mapping_max = 1.0f;
+    cfg->coh.avg_ipd = 1;
+    cfg->coh.invert = 0;
+    cfg->coh.ltg_comp = 0;
+    cfg->coh.ltg_tau_s = 1.0f;
+    cfg->coh.staticgain_db = 0.0f;
+    cfg->coh.delay_blocks = 0;
+
+    /* fshift: plugin defaults (fmin 4000 Hz, fmax 16000 Hz — clamped to
+     * srate/2 at init, df 40 Hz) */
+    cfg->fshift.enabled = 0;
+    cfg->fshift.fmin = 4000.0f;
+    cfg->fshift.fmax = 16000.0f;
+    cfg->fshift.df = 40.0f;
 }
 
 /* ---- construction ------------------------------------------------------ */
@@ -378,7 +425,7 @@ int mha_chain_init(void *mem, size_t bytes, mha_chain_t **c,
     memset(mem, 0, need);
     chain_layout(cfg, sz);
     nbins = chain_nbins(cfg);
-    bands = cfg->bands.enabled ? cfg->bands.nbands : 0u;
+    bands = chain_needs_fftfb(cfg) ? cfg->bands.nbands : 0u;
 
     p = (uint8_t *)mem;
     s = (struct mha_chain *)p;
@@ -485,15 +532,50 @@ int mha_chain_init(void *mem, size_t bytes, mha_chain_t **c,
             return MHAPORT_EINVAL;
         s->enabled |= 1u << MHA_STAGE_NOISE_RED;
     }
-    if (bands) {
+    if (chain_needs_fftfb(cfg)) {
         uint8_t *m;
         TAKE_MEM(L_FFTFB, m);
         if (fftfb_init(m, sz[L_FFTFB], &s->fftfb, cfg->fft.fftlen,
-                       (float)cfg->srate, cfg->bands.fc_hz, bands,
+                       (float)cfg->srate, cfg->bands.fc_hz, cfg->bands.nbands,
                        FFTFB_FTYPE_CENTER, FFTFB_SCALE_LINEAR,
                        FFTFB_SHAPE_HANNING, cfg->bands.fftfb_plateau,
                        cfg->bands.fftfb_normalize))
             return MHAPORT_EINVAL;
+    }
+    if (cfg->coh.enabled) {
+        uint8_t *m;
+        /* band centre frequencies, for the tau-in-periods option */
+        float f0[MHA_CHAIN_MAX_BANDS];
+        const fftfb_band_t *bt = fftfb_bands(s->fftfb);
+        for (k = 0; k < cfg->bands.nbands; k++) f0[k] = bt[k].cf;
+        TAKE_MEM(L_COH, m);
+        if (coherence_init(m, sz[L_COH], &s->coh, cfg->bands.nbands,
+                           (float)cfg->srate
+                           / (float)(cfg->fft.fragsize ? cfg->fft.fragsize
+                                                       : cfg->max_block),
+                           cfg->coh.tau_s, cfg->coh.tau_periods, f0,
+                           cfg->coh.alpha, cfg->coh.limit_db,
+                           cfg->coh.mapping_min, cfg->coh.mapping_max,
+                           cfg->coh.avg_ipd, cfg->coh.invert,
+                           cfg->coh.ltg_comp, cfg->coh.ltg_tau_s,
+                           cfg->coh.staticgain_db, cfg->coh.delay_blocks))
+            return MHAPORT_EINVAL;
+        s->enabled |= 1u << MHA_STAGE_COHERENCE;
+    }
+    if (cfg->fshift.enabled) {
+        uint8_t *m;
+        TAKE_MEM(L_FSHIFT, m);
+        if (fshift_init_inplace(m, sz[L_FSHIFT], &s->fshift,
+                                cfg->fshift.fmin, cfg->fshift.fmax,
+                                cfg->fshift.df, cfg->fft.fftlen, nbins,
+                                cfg->fft.fragsize ? cfg->fft.fragsize
+                                                  : cfg->max_block,
+                                (float)cfg->srate, ch))
+            return MHAPORT_EINVAL;
+        s->enabled |= 1u << MHA_STAGE_FSHIFT;
+    }
+    if (cfg->bands.enabled) {
+        uint8_t *m;
         TAKE_MEM(L_MBAND, m);
         {
             float fb = cfg->bands.fb_hz, drain = cfg->bands.drain_db;
@@ -665,8 +747,10 @@ int mha_chain_set_enabled(mha_chain_t *c, mha_stage_t stage, int on)
     case MHA_STAGE_COMP:       if (!c->comp) return MHAPORT_EINVAL; break;
     case MHA_STAGE_AFC:        if (!c->afc) return MHAPORT_EINVAL; break;
     case MHA_STAGE_WINDNOISE:  if (!c->wn) return MHAPORT_EINVAL; break;
+    case MHA_STAGE_COHERENCE:  if (!c->coh) return MHAPORT_EINVAL; break;
     case MHA_STAGE_NOISE_RED:  if (!c->nsc) return MHAPORT_EINVAL; break;
     case MHA_STAGE_BANDS:      if (!c->fftfb) return MHAPORT_EINVAL; break;
+    case MHA_STAGE_FSHIFT:     if (!c->fshift) return MHAPORT_EINVAL; break;
     case MHA_STAGE_LIMITER:    if (!c->lim) return MHAPORT_EINVAL; break;
     default: break;
     }
@@ -731,6 +815,10 @@ const float *mha_chain_wind_quotient(const mha_chain_t *c)
 { return c ? c->quot_f : NULL; }
 const unsigned *mha_chain_wind_detected(const mha_chain_t *c)
 { return c ? c->det_u : NULL; }
+const float *mha_chain_coh_rlp(const mha_chain_t *c)
+{ return c && c->coh ? coherence_coh_rlp(c->coh) : NULL; }
+const float *mha_chain_coh_c(const mha_chain_t *c)
+{ return c && c->coh ? coherence_coh_c(c->coh) : NULL; }
 float mha_chain_out_peak(const mha_chain_t *c) { return c ? c->out_peak : 0.0f; }
 unsigned mha_chain_nfc_count(const mha_chain_t *c)
 { return c ? c->nfc_sanitized : 0u; }
@@ -856,8 +944,10 @@ void mha_chain_process(mha_chain_t *c, const float *in, float *out,
      * latency and shapes the signal), so an all-off chain must skip it to
      * stay a true passthrough. */
     if (c->stft && (mha_chain_enabled(c, MHA_STAGE_WINDNOISE)
+                    || mha_chain_enabled(c, MHA_STAGE_COHERENCE)
                     || mha_chain_enabled(c, MHA_STAGE_NOISE_RED)
-                    || mha_chain_enabled(c, MHA_STAGE_BANDS))) {
+                    || mha_chain_enabled(c, MHA_STAGE_BANDS)
+                    || mha_chain_enabled(c, MHA_STAGE_FSHIFT))) {
         hop = c->hop;
         for (k = 0; k < frames; k += hop) {
             unsigned n = frames - k;
@@ -870,6 +960,12 @@ void mha_chain_process(mha_chain_t *c, const float *in, float *out,
             if (mha_chain_enabled(c, MHA_STAGE_WINDNOISE) && c->wn) {
                 wn_process(c->wn, c->sre, c->sim, c->det_u, c->quot_f);
             }
+
+            /* the binaural coherence filter: needs the band weights and is
+             * strictly 2-channel (enforced at init) */
+            if (mha_chain_enabled(c, MHA_STAGE_COHERENCE) && c->coh)
+                coherence_process_spec(c->coh, c->sre, c->sim, c->nbins,
+                                       c->fftfb);
 
             if (mha_chain_enabled(c, MHA_STAGE_NOISE_RED) && c->nsc) {
                 npest_process(c->npest, c->sre, c->sim);
@@ -900,6 +996,11 @@ void mha_chain_process(mha_chain_t *c, const float *in, float *out,
                 mband_apply(c->fftfb, c->sre, c->sim, c->channels, c->gains,
                             c->sre, c->sim);
             }
+
+            /* the frequency shifter runs last in the frequency block, after
+             * the WDRC (ex17 order coh -> mbc -> fshift) */
+            if (mha_chain_enabled(c, MHA_STAGE_FSHIFT) && c->fshift)
+                fshift_process_spec(c->fshift, c->sre, c->sim);
 
             stft_spec2wave(c->stft, c->sre, c->sim, blk);
         }

@@ -59,6 +59,38 @@ if mode == "wind":
         f.write(whdr + bytes(wd))
     print("wrote %s: wind test %d frames, float32 stereo @16k" % (out, wn))
     sys.exit(0)
+if mode == "binaural":
+    # 2ch @16k binaural pair covering the coherence range: identical ears
+    # (coh~1), independent noise (coh~0), partially correlated mix, silence
+    import random
+    random.seed(23)
+    BSR = 16000
+    bn = BSR * 6
+    bd = bytearray()
+    phase = 0.0
+    for i in range(bn):
+        tt = i / BSR
+        seg = (i // BSR) % 6
+        c = 0.3 * math.sin(2 * math.pi * 1000 * tt) + 0.05 * math.sin(2 * math.pi * 3000 * tt)
+        n0 = random.uniform(-0.2, 0.2)
+        n1 = random.uniform(-0.2, 0.2)
+        if seg in (0, 1):          # identical ears -> coherence ~ 1
+            v0, v1 = c, c
+        elif seg in (2, 3):        # independent noise -> coherence ~ 0
+            v0, v1 = n0 * 3.0, n1 * 3.0
+        elif seg in (4, 5):        # partial: 0.6 correlated + 0.4 noise
+            v0 = 0.6 * c + 0.4 * n0 * 3.0
+            v1 = 0.6 * c + 0.4 * n1 * 3.0
+        else:                      # silence
+            v0 = v1 = 0.0
+        bd += struct.pack("<2f", max(-1, min(1, v0)), max(-1, min(1, v1)))
+    bhdr = (b"RIFF" + struct.pack("<I", 36 + len(bd)) + b"WAVE"
+            + b"fmt " + struct.pack("<IHHIIHH", 16, 3, 2, BSR, BSR * 8, 8, 32)
+            + b"data" + struct.pack("<I", len(bd)))
+    with open(out, "wb") as f:
+        f.write(bhdr + bytes(bd))
+    print("wrote %s: binaural test %d frames, float32 stereo @16k" % (out, bn))
+    sys.exit(0)
 if mono:
     mono_data = struct.pack("<%df" % n, *ch0)
     hdr = (b"RIFF" + struct.pack("<I", 36 + len(mono_data)) + b"WAVE"
