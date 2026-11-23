@@ -100,6 +100,8 @@ int main(int argc, char **argv)
     jack_options_t jopt = JackNullOption;
     jack_status_t jst;
     float gain_db = 0.0f;
+    float fs_df = 0.0f;         /* 0 = keep the band-limited default */
+    int fitting = 0;
     unsigned i;
     int no[16];     /* per-stage --no flags, indexed by mha_stage_t */
     int want_beam = 0, want_afc = 0;
@@ -120,10 +122,16 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--beam"))     want_beam = 1;
         else if (!strcmp(argv[i], "--afc"))      want_afc = 1;
         else if (!strcmp(argv[i], "--gain") && (int)i + 1 < argc) gain_db = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--fshift-df") && (int)i + 1 < argc) fs_df = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--fitting")) fitting = 1;
         else if (!strcmp(argv[i], "--list")) {
             printf("on by default: hpf comp wn nr bands coh fshift lim\n"
                    "off by default: beam afc\n"
-                   "usage: rt_chain [--no-<stage>]... [--beam] [--afc] [--gain <dB>]\n");
+                   "usage: rt_chain [--no-<stage>]... [--beam] [--afc] [--gain <dB>]\n"
+                   "                [--fshift-df <Hz>] [--fitting]\n"
+                   "  --fshift-df <Hz>  full-band frequency shift (demo: 300 is clearly audible)\n"
+                   "  --fitting         install an exaggerated WDRC prescription so the\n"
+                   "                    compressor is audible (+30 dB for quiet, -10 for loud)\n");
             return 0;
         }
         else { fprintf(stderr, "unknown option %s (see --list)\n", argv[i]); return 2; }
@@ -161,8 +169,21 @@ int main(int argc, char **argv)
         cfg.comp.enabled = 1;
         cfg.wn.enabled   = 1;
         cfg.nr.enabled   = 1;
-        cfg.bands.enabled= 1;               /* unity prescription: passthrough
-                                             * unless a fitting is installed  */
+        cfg.bands.enabled= 1;
+        if (fitting) {
+            /* exaggerated WDRC prescription: grid 0..120 dB SPL, +30 dB for
+             * quiet speech, -10 dB for loud input - compression becomes
+             * audible without real fitting data */
+            static const float row[5] = { 30.0f, 30.0f, 10.0f, 0.0f, -10.0f };
+            unsigned r, rows = cfg.bands.nbands * 2u;
+            float *tab = malloc((size_t)rows * 5u * sizeof(float));
+            for (r = 0; r < rows; r++)
+                memcpy(tab + (size_t)r * 5u, row, sizeof(row));
+            cfg.bands.gain_table_db = tab;
+            cfg.bands.table_len     = 5u;
+            cfg.bands.gt_min_db     = 0.0f;
+            cfg.bands.gt_step_db    = 30.0f;
+        }
         cfg.coh.enabled  = 1;
         cfg.fshift.enabled = 1;
         cfg.lim.enabled  = 1;
@@ -205,6 +226,14 @@ int main(int argc, char **argv)
             }
         }
 
+        if (fs_df != 0.0f) {
+            /* demo: widen the shift to the full band so it is clearly audible
+             * (the default only moves content above 4 kHz by 40 Hz) */
+            cfg.fshift.fmin = 0.0f;
+            cfg.fshift.fmax = 16000.0f;   /* clamped to srate/2 at init */
+            cfg.fshift.df = fs_df;
+        }
+
         msz = mha_chain_memsize(&cfg);
         asz = mha_chain_arena_memsize(&cfg);
         mem = malloc(msz);
@@ -219,6 +248,8 @@ int main(int argc, char **argv)
             float g[2] = { gain_db, gain_db };
             mha_chain_set_gain_db(chain, g);
         }
+        if (fitting)
+            printf("fitting: +30 dB < 30 dB SPL, 0 dB @ 60, -10 dB > 90 (WDRC audible)\n");
 
         accin  = calloc(HOP * 2u, sizeof(float));
         accout = calloc(HOP * 2u, sizeof(float));
