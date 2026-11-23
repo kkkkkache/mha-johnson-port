@@ -66,6 +66,7 @@ port/
 ├── firdesign/              ADM FIR 设计(host 上离线跑,结果烧表)
 ├── nlms/                   NLMS 参考(AFC/链路自适用共用)
 ├── demo/                   webgui 实时演示配置(dc_simple + gain)
+├── rt/                     JACK 实时壳:完整 mha_chain 在本机实时跑
 ├── sdk_stage/              DSP 集成骨架
 └── tests/
     ├── gen_input.py        测试输入(压缩三区/风噪/双耳相干覆盖)
@@ -121,8 +122,39 @@ void <algo>_free(<algo>_t *s);
 ```bash
 cd port/tests
 ./run_all.sh /path/to/openMHA
-# 14 项单级对拍 + chain 集成测试,全部 PASS
+# 17 项单级对拍 + chain 集成测试,全部 PASS
 ```
+
+## 本机实时试听(rt/rt_chain)
+
+完整 mha_chain 以 JACK 客户端形式实时运行(需 qjackctl/jackd 已启动):
+
+```bash
+cd port/rt
+cc -O2 -std=c99 -w -I../common -I../chain -I../fftfb -I../stft -I../fftbank \
+   -I../dc -I../mband -I../sine -I../fader -I../specops -I../iir -I../firdesign \
+   -I../levelmatch -I../resample -I../gtfb -I../afc -I../nr -I../adm -I../windnoise \
+   -I../fshift -I../coherence -I/opt/homebrew/include rt_chain.c ../chain/mha_chain.c \
+   ../gain/gain_port.c ../dc_simple/dc_simple_port.c ../dc/dc_port.c ../iir/iir_port.c \
+   ../afc/afc_port.c ../adm/adm_port.c ../stft/stft_port.c ../stft/stft_alloc.c \
+   ../windnoise/wn_port.c ../nr/npest_port.c ../nr/nsc_port.c ../fftfb/fftfb_port.c \
+   ../mband/mband_port.c ../softclip/softclip_port.c ../firdesign/firdesign_port.c \
+   ../fshift/fshift_port.c ../coherence/coherence_port.c \
+   -include ../stft/kiss_fft_alloc_cfg.h ../stft/kiss_fft.c ../stft/kiss_fftr.c \
+   -I/opt/homebrew/include -L/opt/homebrew/lib -ljack -lm -o rt_chain
+
+./rt_chain                  # 采集麦克风 -> 完整链 -> 播放;Ctrl-C 退出并打印诊断
+./rt_chain --gain -10       # 先压低音量试听,避免啸叫
+./rt_chain --no-coh         # 关掉某级做 A/B
+```
+
+- 级开关:`--no-hpf/--no-comp/--no-wn/--no-nr/--no-bands/--no-coh/--no-fshift/--no-lim`;
+  `--beam`(需多麦接口)、`--afc`(闭环参数需按实测延迟调)默认关
+- jackd 的 CoreAudio 设备按 **UID** 匹配最稳(显示名匹配会回退到系统默认):
+  `jackd -d coreaudio -r 44100 -p 64 -C BuiltInMicrophoneDevice -P BlackHole2ch_UID -i1 -o2`
+- 配合聚合设备:playback_1/2 = BlackHole(Friture 探头)、playback_3/4 = 可听设备;
+  只有一个采集口时,rt_chain 自动把 ch0 复制到 ch1(单麦双通道)
+- 12 s 实测:7835 回调、0 xruns、非有限值 0、输出峰值 0.065(麦克风拾音)
 
 ## 回归保证
 
