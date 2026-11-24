@@ -236,3 +236,82 @@ cd port/rt                         # 本机实时试听(需 qjackctl/jackd 运�
 ```
 
 编译命令与 jackd 设备匹配注意事项见 `port/README.md`。
+
+---
+
+## 8. HiFi 5 DSP 迁移待办清单
+
+### 8.1 现状体检(已核实)
+
+| 项 | 现状 | 迁移含义 |
+|---|---|---|
+| 语言/依赖 | 全部 C99,**仅标准头**(stdlib/string/math/stdint/float/stddef)+ libm | 交叉编译无障碍 |
+| process 路径堆分配 | 无。唯一 `malloc` 在 `kiss_fft.c` 的 plan 分配,且仅在 `_init` 期 | 需确认 `KISS_FFT_MALLOC` 走 arena(本仓库已用 `stft_alloc.c` 包装) |
+| `double` 使用 | 仅 3 处:stft 13、adm 10、nr 5(全部在 init/系数计算,不在每样本内层循环) | HiFi 5 的 double 是软件模拟,**必须核对是否真的只在 init 期** |
+| SIMD | **零**(除 kissfft 自带的少量宏) | 全部 DSP 内层循环待向量化 |
+| 全链内存(44.1k,4 带,全级) | **172.7 KB**(链 108.5 KB + kissfft 64.2 KB) | HiFi 5 片上 RAM 量级匹配,需核对具体芯片 |
+| 窗/系数表 | 每级自带,`MAX_BANDS 16` / `MAX_GAIN_POINTS 32` 定长 | 已适合静态分配 |
+
+### 8.2 待办(按优先级)
+
+**P0 — 阻塞项,不做无法上板**
+
+1. **`double` 审计与定点化决策**
+   - stft(13 处):窗函数与缩放系数计算——确认全在 `stft_init`,可保留 double 或改 float 后重对拍
+   - adm(10 处):**已核实全在 init 路径**(`delay_coeff` 设计延迟补偿 FIR、`exp(-1/(fs*tau))`
+     算 beta 平滑系数),process 内层无 double。因此可直接保留,不影响实时性能
+   - nr(5 处):倒谱平滑的中间量
+   - 做法:在每处加 `#ifdef MHA_PORT_NO_DOUBLE` 走 float 路径,用现有对拍套件量化精度损失
+
+2. **kissfft → HiFi 5 原生 FFT**
+   - 替换点已被 `stft_port.c` 隔离(只有 `stft_wave2spec/spec2wave` 调 kissfft)
+   - 需保持:实数 FFT、1/N 前向预缩放、往返恒等(这几条是对拍一致性的前提)
+   - 备选先做 kissfft 的 SIMD 化(`_kiss_fft_guts.h` 有宏钩子),再换硬件库
+
+3. **内存布局核对**:HiFi 5 的 XT 向量 load 要求对齐(通常 8/16 字节),
+   当前 `chain_layout` 已按 8 字节对齐切分(`(sz[i]+7)&~7`),需按目标 ISA 调整对齐粒度
+
+**P1 — 性能,决定能否实时**
+
+4. **内层循环向量化**(按收益排序,基于循环数统计)
+   - `fftfb`/`mband`(17 个循环):带权重累加、逐带增益应用——**逐 bin 独立,最易 SIMD**
+   - `coherence`(12):每带的 bin 累加(复数共轭积 + 功率加权)——占用频域块主要算力
+   - `nr/nsc`(8):逐 bin Wiener 增益
+   - `dc_simple`/`dc`(6/4):逐通道一阶滤波——可多通道并行
+   - `adm`(5):FIR 卷积——**HiFi 5 有专门的 FIR/复数 MAC 指令,收益最大**
+   - 参照:openMHA 自带 `gtfb_simd` 插件(把标量 Gammatone 改成 SIMD 的官方范例),
+     port 的 `gtfb` 可照此改造
+
+5. **AFC 的 NLMS**:逐 tap 更新是向量化的理想对象,但**收敛路径对舍入敏感**
+   (闭环自适应会放大差异),需在改完后用**闭环测试**而不是开环对拍验证
+
+**P2 — 集成与工程化**
+
+6. **采样率/参数标定接口**:把 `adm` 的 FIR 设计(`firdesign`,host 侧)产物固化成 const 表烧进固件;
+   AFC 的 `d_forward/d_roundtrip` 需实测环路延迟后配置
+7. **SDK 集成**:`port/sdk_stage/patch_sdk.sh` 已具备把 `mha_kernel` 注册为 `FUNC_MHA_KERNEL`
+   的机制(需在装 AB159x SDK 的 Windows 环境执行)
+8. **实时调度**:`rt_chain` 的"累积 hop 再处理"模式需换成 DSP 侧的帧中断驱动;
+   hop 与 DSP 帧长必须对齐(当前 hop=128 @16k / 256 @44.1k)
+9. **护栏与降级**:`nfc_count` / `afc_recoveries` 的计数需要接到日志或状态上报,
+   板上无法像 PC 一样"看输出波形"判断异常
+
+### 8.3 迁移验证清单
+
+| 阶段 | 验收标准 |
+|---|---|
+| double → float | 现有 17 项对拍仍 PASS(容差可能需要从 1e-4 放宽,需逐项记录) |
+| FFT 替换 | 往返恒等测试 + nr/adm/wn/coh/fshift 五项对拍 PASS |
+| SIMD 化(逐内核) | 该内核单级对拍 PASS;AFC 改闭环测试 |
+| 内存对齐调整 | 全链集成 + 实时无 xrun |
+| 上板 | 延迟实测 ≤10ms、CPU 占用留 30% 余量、长时运行 nfc=0 |
+
+### 8.4 风险提示
+
+- **最大的行为风险仍是 AFC 的闭环自适应**(不是 adm):NLMS tap 更新若改 float 或 SIMD,
+  闭环会放大任何舍入差异,必须用闭环测试验证而非开环对拍;
+  adm 的 double 已确认只在 init,风险解除
+- **kissfft 的归一化约定**:1/N 前向预缩放 + 无后缩放,替换 FFT 时必须严格匹配,
+  否则全链电平会差常数倍(且所有基于绝对电平的级都会错)
+- **不要为了性能动 denormal 清零**:HiFi 5 若启用 FTZ/DAZ,该步可删但要重新对拍;
+  若未启用而未清零,递归状态会被 denormal 拖成性能悬崖
