@@ -212,7 +212,9 @@ void dc_simple_process(dc_simple_t *s, float *buf, unsigned frames)
     for (k = 0; k < s->channels; k++) {
         for (t = 0; t < frames; t++) {
             float x = buf[k + s->channels * t];
-            float l = mhaport_pa2dbspl(fabsf(x), 1e-10f);
+            /* fast pa2dbspl: per-sample log10f -> atanh-series logf (2e-7 rel,
+             * DSP target has no hardware transcendentals at all) */
+            float l = mhaport_pa2dbspl_fast(fabsf(x), 1e-10f);
             s->levels[k + s->channels * t] = level_step(s, k, l);
         }
     }
@@ -231,7 +233,9 @@ void dc_simple_process(dc_simple_t *s, float *buf, unsigned frames)
             if (g > p->maxgain)  /* std::min(g, maxgain) */
                 g = p->maxgain;
             {
-                float linear = (float)pow(10.0, 0.05 * (double)g);
+                /* fast expf replaces per-sample double pow(10, g/20):
+                 * 10^(g/20) = expf(g * 0.05 * ln10), ~1e-7 rel */
+                float linear = mhaport_fast_expf(g * 0.11512925464970229f);
                 buf[k + s->channels * t] *= linear;
             }
         }
@@ -243,12 +247,14 @@ void dc_simple_process(dc_simple_t *s, float *buf, unsigned frames)
 /* ---- inplace variants ----------------------------------------------------- */
 size_t dc_simple_memsize(unsigned channels, unsigned max_block)
 {
-    size_t need = sizeof(dc_simple_t)
-                + (size_t)channels * sizeof(dc_simple_ch_params_t)
-                + (size_t)channels * 10u * sizeof(float)      /* m/y0 comp/exp/lim + atk/dec + mon_l/mon_g */
-                + (size_t)channels * max_block * sizeof(float) /* levels */
-                + 16;
-    return need;
+    /* mirror the init_inplace carve exactly: every sub-array starts on an
+     * 8-byte boundary, so the footprint sums the ROUNDED segment sizes
+     * (a flat sum + fixed slack undercounts by up to 7 bytes per array);
+     * requires mem to be 8-aligned, as all callers guarantee */
+    return ((sizeof(dc_simple_t) + 7u) & ~(size_t)7u)
+         + (((size_t)channels * sizeof(dc_simple_ch_params_t) + 7u) & ~(size_t)7u)
+         + 10u * (((size_t)channels * sizeof(float) + 7u) & ~(size_t)7u) /* m/y0 comp/exp/lim + atk/dec + mon_l/mon_g */
+         + (size_t)channels * max_block * sizeof(float);                 /* levels */
 }
 
 int dc_simple_init_inplace(void *mem, size_t bytes, dc_simple_t **s,

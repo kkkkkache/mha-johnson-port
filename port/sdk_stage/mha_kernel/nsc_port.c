@@ -176,7 +176,10 @@ void nsc_process(nsc_t *s, const float *sre, const float *sim,
             float xi_ml = gamma_post - 1.0f;
             float lam = s->noise_pow[i]
                       * (xi_ml > s->xi_min ? xi_ml : s->xi_min);
-            float lg = (float)log(lam);
+            /* fast logf replaces per-bin double log(): 2e-7 rel (DSP target
+             * has no hardware double); lam <= 0 -> -inf, friendly() -> 0
+             * like the original log path */
+            float lg = mhaport_fast_logf(lam);
             s->lambda_ml[i] = mhaport_friendly(lg);
         }
 
@@ -270,7 +273,7 @@ void nsc_process(nsc_t *s, const float *sre, const float *sim,
         for (c = 0; c < C; c++) {
             size_t i = (size_t)c * nfreq + f;
             float denom = s->noise_pow[i] > NSC_EPS ? s->noise_pow[i] : NSC_EPS;
-            float lambda_spec = (float)exp(s->kappa_const + s->lambda_spec[i]);
+            float lambda_spec = mhaport_fast_expf(s->kappa_const + s->lambda_spec[i]);
             lambda_spec = mhaport_friendly(lambda_spec);
             float xi = lambda_spec / denom;
             xi = xi > s->xi_min ? xi : s->xi_min;

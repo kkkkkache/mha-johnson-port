@@ -212,7 +212,9 @@ void dc_simple_process(dc_simple_t *s, float *buf, unsigned frames)
     for (k = 0; k < s->channels; k++) {
         for (t = 0; t < frames; t++) {
             float x = buf[k + s->channels * t];
-            float l = mhaport_pa2dbspl(fabsf(x), 1e-10f);
+            /* fast pa2dbspl: per-sample log10f -> atanh-series logf (2e-7 rel,
+             * DSP target has no hardware transcendentals at all) */
+            float l = mhaport_pa2dbspl_fast(fabsf(x), 1e-10f);
             s->levels[k + s->channels * t] = level_step(s, k, l);
         }
     }
@@ -231,7 +233,9 @@ void dc_simple_process(dc_simple_t *s, float *buf, unsigned frames)
             if (g > p->maxgain)  /* std::min(g, maxgain) */
                 g = p->maxgain;
             {
-                float linear = (float)pow(10.0, 0.05 * (double)g);
+                /* fast expf replaces per-sample double pow(10, g/20):
+                 * 10^(g/20) = expf(g * 0.05 * ln10), ~1e-7 rel */
+                float linear = mhaport_fast_expf(g * 0.11512925464970229f);
                 buf[k + s->channels * t] *= linear;
             }
         }
@@ -241,14 +245,23 @@ void dc_simple_process(dc_simple_t *s, float *buf, unsigned frames)
 }
 
 /* ---- inplace variants ----------------------------------------------------- */
+/* memsize must mirror the init_inplace carve segment by segment: every
+ * sub-array starts at an 8-byte boundary, so the footprint is the sum of
+ * the ROUNDED segment sizes, not the flat total (each rounding adds up to
+ * 7 bytes; 12 arrays can add far more than a fixed slack covers).
+ * Requires mem to be 8-aligned, as guaranteed by TAKE_MEM in mha_chain
+ * and the other callers. */
+static size_t dc_simple_a8(size_t x) { return (x + 7u) & ~(size_t)7u; }
+
 size_t dc_simple_memsize(unsigned channels, unsigned max_block)
 {
-    size_t need = sizeof(dc_simple_t)
-                + (size_t)channels * sizeof(dc_simple_ch_params_t)
-                + (size_t)channels * 10u * sizeof(float)      /* m/y0 comp/exp/lim + atk/dec + mon_l/mon_g */
-                + (size_t)channels * max_block * sizeof(float) /* levels */
-                + 16;
-    return need;
+    /* after mon_g the running base is still 8-aligned (every prior advance
+     * was rounded up), so the final rounding before levels is a no-op and
+     * the levels array ends exactly at this total */
+    return dc_simple_a8(sizeof(dc_simple_t))
+         + dc_simple_a8((size_t)channels * sizeof(dc_simple_ch_params_t))
+         + 10u * dc_simple_a8((size_t)channels * sizeof(float))  /* m/y0 comp/exp/lim + atk/dec + mon_l/mon_g */
+         + (size_t)channels * max_block * sizeof(float);         /* levels */
 }
 
 int dc_simple_init_inplace(void *mem, size_t bytes, dc_simple_t **s,

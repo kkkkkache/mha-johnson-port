@@ -74,19 +74,27 @@ void npest_process(npest_t *s, const float *sre, const float *sim)
             s->noisePow[k] += s->noisyPer[k] / 5.0f;
     }
     for (k = 0; k < cnt; k++) {
-        double snrPost1 = s->noisyPer[k] / s->noisePow[k];
-        double gexp = s->logGLRFact + (double)s->GLRexp * snrPost1;
-        double GLR = (double)s->priorFact * exp(gexp < 200.0 ? gexp : 200.0);
-        double PH1 = GLR / (1.0 + GLR);
-        s->PH1mean[k] = (float)(s->alphaPH1mean * s->PH1mean[k]
-                                + (1.0f - s->alphaPH1mean) * PH1);
+        /* float32 + fast expf: the original computes this per bin in double,
+         * which is software-emulated on the DSP target; ~1e-7 rel */
+        float snrPost1 = s->noisyPer[k] / s->noisePow[k];
+        float gexp = s->logGLRFact + s->GLRexp * snrPost1;
+        float GLR = s->priorFact * mhaport_fast_expf(gexp < 200.0f ? gexp : 200.0f);
+        /* the original computes exp() on doubles (exp(200) = 7e86, finite):
+         * PH1 = GLR/(1+GLR) saturates to 1. Float expf overflows to inf for
+         * gexp > ~88.4, and inf/inf = NaN would poison PH1mean/noisePow
+         * forever - saturate instead so PH1 reaches 1.0f the same way */
+        if (GLR > FLT_MAX)
+            GLR = FLT_MAX;
+        float PH1 = GLR / (1.0f + GLR);
+        s->PH1mean[k] = s->alphaPH1mean * s->PH1mean[k]
+                      + (1.0f - s->alphaPH1mean) * PH1;
         if (s->PH1mean[k] > 0.99f)
-            PH1 = (PH1 < 0.99) ? PH1 : 0.99;
+            PH1 = (PH1 < 0.99f) ? PH1 : 0.99f;
         {
-            double estimate = PH1 * s->noisePow[k]
-                            + (1.0 - PH1) * s->noisyPer[k];
-            s->noisePow[k] = (float)(s->alphaPSD * s->noisePow[k]
-                                     + (1.0f - s->alphaPSD) * estimate);
+            float estimate = PH1 * s->noisePow[k]
+                           + (1.0f - PH1) * s->noisyPer[k];
+            s->noisePow[k] = s->alphaPSD * s->noisePow[k]
+                           + (1.0f - s->alphaPSD) * estimate;
         }
     }
     s->frameno++;
